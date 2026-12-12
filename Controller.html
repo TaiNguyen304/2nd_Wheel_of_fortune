@@ -741,25 +741,35 @@
             });
         }
 
-        async function updateWheelStateFields(updates) {
-            if (!roomId) return;
-            const { data } = await supabase
-                .from('game_room_state')
-                .select('wheel_state')
-                .eq('room_id', roomId)
-                .single();
+        let wheelStateWriteQueue = Promise.resolve();
 
-            let currentState = {};
-            if (data && data.wheel_state) {
-                currentState = data.wheel_state;
-            }
+        function updateWheelStateFields(updates) {
+            if (!roomId) return Promise.resolve();
+            const task = wheelStateWriteQueue.then(async () => {
+                try {
+                    const { data } = await supabase
+                        .from('game_room_state')
+                        .select('wheel_state')
+                        .eq('room_id', roomId)
+                        .single();
 
-            const newState = Object.assign({}, currentState, updates);
+                    let currentState = {};
+                    if (data && data.wheel_state) {
+                        currentState = data.wheel_state;
+                    }
 
-            await supabase
-                .from('game_room_state')
-                .update({ wheel_state: newState })
-                .eq('room_id', roomId);
+                    const newState = Object.assign({}, currentState, updates);
+
+                    await supabase
+                        .from('game_room_state')
+                        .update({ wheel_state: newState })
+                        .eq('room_id', roomId);
+                } catch (e) {
+                    console.warn('updateWheelStateFields error:', e);
+                }
+            });
+            wheelStateWriteQueue = task.catch(() => {});
+            return task;
         }
 
         async function loadRoomState() {
@@ -889,9 +899,25 @@
             updateWheelStateFields({ currentRotation: currentRotation });
         }
 
+        let isChannelSubscribed = false;
+        let channelReconnectTimer = null;
+
+        function scheduleChannelReconnect() {
+            if (!roomId || channelReconnectTimer) return;
+            channelReconnectTimer = setTimeout(function () {
+                channelReconnectTimer = null;
+                if (!isChannelSubscribed && roomId) {
+                    initChannel();
+                }
+            }, 2000);
+        }
+
         function initChannel() {
             if (!roomId) return;
-            if (channel) supabase.removeChannel(channel);
+            if (channel) {
+                try { supabase.removeChannel(channel); } catch (e) { }
+            }
+            isChannelSubscribed = false;
 
             channel = supabase.channel('wheel_room_' + roomId, {
                 config: { broadcast: { ack: true, self: true } }
@@ -918,10 +944,43 @@
                     currentRotation = parseFloat(payload.payload.targetRot);
                     updateWheelStateFields({ currentRotation: currentRotation });
                 }
+            }).on('broadcast', { event: 'clock_ping' }, function (msg) {
+                const p = msg && msg.payload;
+                if (!p || !p.clientId) return;
+                channel.send({
+                    type: 'broadcast',
+                    event: 'clock_pong',
+                    payload: {
+                        clientId: p.clientId,
+                        t0: p.t0,
+                        controllerNow: Date.now()
+                    }
+                }).catch(() => {});
             });
 
-            channel.subscribe();
+            channel.subscribe((status) => {
+                if (status === 'SUBSCRIBED') {
+                    isChannelSubscribed = true;
+                    channel.send({
+                        type: 'broadcast',
+                        event: 'controller_ready',
+                        payload: { controllerNow: Date.now() }
+                    }).catch(() => {});
+                } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+                    isChannelSubscribed = false;
+                    scheduleChannelReconnect();
+                }
+            });
         }
+
+        window.addEventListener('online', function () {
+            if (roomId && !isChannelSubscribed) initChannel();
+        });
+        document.addEventListener('visibilitychange', function () {
+            if (document.visibilityState === 'visible' && roomId && !isChannelSubscribed) {
+                initChannel();
+            }
+        });
 
         function requireRoom() {
             if (!roomId || !channel) {
@@ -933,11 +992,28 @@
 
         function sendEvent(eventName, payloadData) {
             if (!requireRoom()) return;
-            channel.send({
-                type: 'broadcast',
-                event: eventName,
-                payload: payloadData
-            });
+            try {
+                const res = channel.send({
+                    type: 'broadcast',
+                    event: eventName,
+                    payload: payloadData
+                });
+                if (res && typeof res.then === 'function') {
+                    res.then(function (status) {
+                        if (status !== 'ok') {
+                            setTimeout(function () {
+                                if (channel) {
+                                    channel.send({
+                                        type: 'broadcast',
+                                        event: eventName,
+                                        payload: payloadData
+                                    }).catch(() => {});
+                                }
+                            }, 250);
+                        }
+                    }).catch(() => {});
+                }
+            } catch (e) { }
         }
 
         let currentRotation = 270;
@@ -1630,17 +1706,31 @@
             return Date.now();
         }
 
-        // BỔ SUNG: Hàm phát/dừng âm thanh theo phòng (đồng bộ lịch trình chính xác)
+        let soundSeqCounter = 0;
+
+        // BỔ SUNG: Hàm phát/dừng âm thanh theo phòng (đồng bộ lịch trình + dự phòng DB xuyên mạng)
         function triggerSound(soundFile) {
             if (!requireRoom()) return;
+            const now = getSyncedNow();
+            const soundId = now.toString(36) + '_' + (++soundSeqCounter) + '_' + Math.random().toString(36).slice(2, 6);
+
             if (soundFile === 'STOP') {
-                sendEvent('play_sound', { sound: 'STOP', targetTime: 0, timestamp: Date.now() });
+                const stopPayload = { sound: 'STOP', targetTime: 0, timestamp: now, sentAt: now, soundId: soundId };
+                sendEvent('play_sound', stopPayload);
+                updateWheelStateFields({
+                    soundEvent: { id: soundId, sound: 'STOP', targetTime: 0, sentAt: now }
+                });
                 return;
             }
-            // Lên lịch trước 350ms để gói tin Supabase kịp truyền đến cả 5 client
+
+            // Lên lịch trước 350ms để gói tin Supabase kịp truyền đến tất cả màn hình ở nhiều mạng/vị trí
             const SCHEDULE_BUFFER_MS = 350;
-            const targetTime = getSyncedNow() + SCHEDULE_BUFFER_MS;
-            sendEvent('play_sound', { sound: soundFile, targetTime: targetTime, timestamp: targetTime });
+            const targetTime = now + SCHEDULE_BUFFER_MS;
+            const payload = { sound: soundFile, targetTime: targetTime, timestamp: targetTime, sentAt: now, soundId: soundId };
+            sendEvent('play_sound', payload);
+            updateWheelStateFields({
+                soundEvent: { id: soundId, sound: soundFile, targetTime: targetTime, sentAt: now }
+            });
         }
         
         function easeTiltSubWheel(direction) {
